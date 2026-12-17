@@ -391,10 +391,17 @@ impl<'a> QueryBuilder<'a> {
                 ("subject", &f.subject),
             ] {
                 if let Some(v) = v {
-                    add(
-                        format!("lower(emails.{col}) LIKE ? ESCAPE '\\'"),
-                        vec![Arg::Text(like_pattern(v))],
-                    );
+                    if indexable(v) {
+                        let e = index_contains(&[col], v);
+                        add(e.sql, e.args);
+                    } else {
+                        // Too short for trigrams: a scan, exact about accents
+                        // (folding them in SQL takes seconds on a large index).
+                        add(
+                            format!("lower(emails.{col}) LIKE ? ESCAPE '\\'"),
+                            vec![Arg::Text(like_pattern(v))],
+                        );
+                    }
                 }
             }
             if let Some(q) = f.upstream_part() {
@@ -402,11 +409,40 @@ impl<'a> QueryBuilder<'a> {
                     Some(mb) => vec![resolve_id(self.call, mb).0],
                     None => Vec::new(),
                 };
-                let ids = self.s.search(self.a, mailboxes, &q).await?;
-                add(
-                    "emails.id IN (SELECT value FROM json_each(?))".to_string(),
-                    vec![Arg::Text(json_list(&ids))],
-                );
+                // A text-only condition also matches the index's addresses,
+                // subject and preview without regard to accents: servers
+                // match accents exactly ("novak" misses "Nováková"), and
+                // Exchange cannot search accented text at all.
+                let index_text = f.text.as_ref().filter(|t| {
+                    indexable(t) && f.body.is_none() && f.bcc.is_none() && f.header.is_empty()
+                });
+                let ids = match self.s.search(self.a, mailboxes, &q).await {
+                    Ok(ids) => ids,
+                    Err(Error::Method(me))
+                        if index_text.is_some() && me.type_ == "unsupportedFilter" =>
+                    {
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
+                match index_text {
+                    Some(t) => {
+                        let e = index_contains(&INDEX_TEXT_COLUMNS, t);
+                        let mut a = vec![Arg::Text(json_list(&ids))];
+                        a.extend(e.args);
+                        add(
+                            format!(
+                                "(emails.id IN (SELECT value FROM json_each(?)) OR {})",
+                                e.sql
+                            ),
+                            a,
+                        );
+                    }
+                    None => add(
+                        "emails.id IN (SELECT value FROM json_each(?))".to_string(),
+                        vec![Arg::Text(json_list(&ids))],
+                    ),
+                }
             }
             if conds.is_empty() {
                 return Ok(SqlExpr::plain("1"));
@@ -430,6 +466,29 @@ fn keyword_expr(tbl: &str, kw: &str) -> SqlExpr {
             sql: format!("EXISTS (SELECT 1 FROM json_each({tbl}.keywords) WHERE key = ?)"),
             args: vec![Arg::Text(kw)],
         },
+    }
+}
+
+/// The index columns a `text` condition also matches (accent-insensitive).
+const INDEX_TEXT_COLUMNS: [&str; 5] = ["from_addr", "to_addr", "cc", "subject", "preview"];
+
+/// Shortest value the trigram index can match.
+const MIN_INDEX_CHARS: usize = 3;
+
+/// Whether the trigram index `email_text` can match `v`.
+fn indexable(v: &str) -> bool {
+    v.chars().count() >= MIN_INDEX_CHARS
+}
+
+/// The `emails` rows whose columns `cols` contain `v`, ignoring case and
+/// accents; `v` must be [`indexable`]. Matched in the trigram index
+/// `email_text` (see mailindex::schema), which holds the names and addresses
+/// of the address columns, not their JSON.
+fn index_contains(cols: &[&str], v: &str) -> SqlExpr {
+    let phrase = format!("\"{}\"", v.replace('"', "\"\""));
+    SqlExpr {
+        sql: "emails.rowid IN (SELECT rowid FROM email_text WHERE email_text MATCH ?)".to_string(),
+        args: vec![Arg::Text(format!("{{{}}} : {phrase}", cols.join(" ")))],
     }
 }
 

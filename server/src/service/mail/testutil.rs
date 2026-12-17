@@ -39,6 +39,8 @@ pub(super) struct Faults {
     pub(super) writes: Option<ErrorKind>,
     /// Every fetch fails with this kind.
     pub(super) fetches: Option<ErrorKind>,
+    /// Every search fails with this kind.
+    pub(super) searches: Option<ErrorKind>,
 }
 
 /// An upstream whose server is a map of raw messages; writes go to the index
@@ -290,6 +292,7 @@ impl Upstream for FakeUpstream {
 
     async fn search(&self, mailbox_id: &str, q: &SearchQuery) -> Result<Vec<String>, Error> {
         self.searches.fetch_add(1, Ordering::SeqCst);
+        fault(self.faults.lock().unwrap().searches, "search")?;
         let ids: Vec<String> =
             sqlx::query_scalar("SELECT email_id FROM memberships WHERE mailbox_id = ?")
                 .bind(mailbox_id)

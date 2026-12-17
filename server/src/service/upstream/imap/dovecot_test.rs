@@ -547,3 +547,139 @@ async fn test_dovecot_failures() {
         rep.imap
     );
 }
+
+/// Exchange answers `SEARCH CHARSET UTF-8` with `NO [BADCHARSET]`: the search
+/// is run again with the ASCII parts of the words, and the next one skips the
+/// refused form.
+#[tokio::test]
+async fn test_dovecot_search_badcharset() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(srv) = imaptest::dovecot() else {
+        return;
+    };
+    let (addr, refused) = badcharset_proxy(srv.addr.clone()).await;
+    let user = srv.new_user();
+    let mbox = user.dial().await;
+    let cfg = config(&addr, &user.name, &user.password, None);
+    let dir = tempfile::tempdir().unwrap();
+    let idx = Arc::new(Store::open(dir.path(), &cfg.account_id).await.unwrap());
+    let up = new_with_options(cfg, idx.clone(), Options::default());
+    let mut h = Harness {
+        up,
+        idx,
+        mbox,
+        _dir: dir,
+    };
+    let hit = h
+        .mbox
+        .append_sample("INBOX", "Financování AMENIT", &[])
+        .await;
+    h.mbox.append_sample("INBOX", "faktura", &[]).await;
+    h.sync(full()).await;
+    let inbox = h.mailbox_id("INBOX").await;
+    let id = h.email_in("INBOX", hit).await;
+    let q = |t: &str| up::SearchQuery {
+        text: vec![t.to_owned()],
+        ..up::SearchQuery::default()
+    };
+
+    let found = h.up.search(&inbox, &q("Financování")).await.unwrap();
+    assert_eq!(found, vec![id.clone()]);
+    assert_eq!(refused.load(SeqCst), 1);
+    // Learned: straight to the ASCII form, case-insensitive like IMAP.
+    let found = h.up.search(&inbox, &q("financování amenit")).await.unwrap();
+    assert_eq!(found, vec![id.clone()]);
+    assert_eq!(refused.load(SeqCst), 1, "UTF-8 sent again after BADCHARSET");
+    // ASCII never needed CHARSET.
+    assert_eq!(h.up.search(&inbox, &q("faktura")).await.unwrap().len(), 1);
+    // No usable ASCII part: refused without asking the server.
+    let err = h.up.search(&inbox, &q("čí")).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Rejected, "{err}");
+    assert_eq!(refused.load(SeqCst), 1);
+}
+
+/// A TCP proxy to `upstream` that answers every `SEARCH CHARSET UTF-8` itself
+/// with `NO [BADCHARSET (US-ASCII)]`, as Exchange 2019 does; the counter
+/// counts those answers.
+async fn badcharset_proxy(upstream: String) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap().to_string();
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = refused.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = ln.accept().await {
+            let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            tokio::spawn(badcharset_relay(client, server, r.clone()));
+        }
+    });
+    (addr, refused)
+}
+
+async fn badcharset_relay(
+    client: tokio::net::TcpStream,
+    server: tokio::net::TcpStream,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (cr, cw) = client.into_split();
+    let (mut sr, mut sw) = server.into_split();
+    let cw = Arc::new(tokio::sync::Mutex::new(cw));
+    let down = cw.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 << 10];
+        while let Ok(n) = sr.read(&mut buf).await {
+            if n == 0 || down.lock().await.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = down.lock().await.shutdown().await;
+    });
+    let mut cr = BufReader::new(cr);
+    // The tag of the command being answered here instead of by the server.
+    let mut refusing: Option<String> = None;
+    loop {
+        let mut line = Vec::new();
+        if cr.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line).into_owned();
+        if refusing.is_none() && text.to_ascii_uppercase().contains(" SEARCH CHARSET UTF-8") {
+            refusing = Some(text.split(' ').next().unwrap_or("*").to_owned());
+        }
+        if refusing.is_none() && sw.write_all(&line).await.is_err() {
+            break;
+        }
+        if let Some((n, sync)) = literal_of(&text) {
+            if refusing.is_some() && sync {
+                let _ = cw.lock().await.write_all(b"+ go ahead\r\n").await;
+            }
+            let mut lit = vec![0u8; n];
+            if cr.read_exact(&mut lit).await.is_err() {
+                break;
+            }
+            if refusing.is_none() && sw.write_all(&lit).await.is_err() {
+                break;
+            }
+            continue; // the command goes on after the literal
+        }
+        if let Some(tag) = refusing.take() {
+            refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let no = format!(
+                "{tag} NO [BADCHARSET (US-ASCII)] The specified charset is not supported.\r\n"
+            );
+            let _ = cw.lock().await.write_all(no.as_bytes()).await;
+        }
+    }
+}
+
+/// The length of the literal announced at the end of `line` (`{n}`, `{n+}`,
+/// `{n-}`) and whether it waits for a continuation.
+fn literal_of(line: &str) -> Option<(usize, bool)> {
+    let body = line.trim_end_matches(['\r', '\n']).strip_suffix('}')?;
+    let spec = &body[body.rfind('{')? + 1..];
+    let (num, sync) = match spec.strip_suffix(['+', '-']) {
+        Some(n) => (n, false),
+        None => (spec, true),
+    };
+    Some((num.parse().ok()?, sync))
+}

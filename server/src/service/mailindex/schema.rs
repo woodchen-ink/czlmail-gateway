@@ -212,6 +212,98 @@ pub fn create_statements() -> Vec<String> {
     out
 }
 
+/// The names and addresses of an address column (JSON `[{name,email}]`) as
+/// plain text. The JSON itself is not indexed: its keys would match every
+/// message ("mail", "name").
+fn address_text(col: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({col}) THEN CASE WHEN json_type({col}) = 'array' THEN \
+         (SELECT coalesce(group_concat(coalesce(json_extract(value, '$.name'), '') || ' ' || \
+         coalesce(json_extract(value, '$.email'), ''), ' '), '') \
+         FROM json_each({col}) WHERE type = 'object') \
+         ELSE {col} END ELSE coalesce({col}, '') END"
+    )
+}
+
+/// The statements creating `email_text`: case- and accent-insensitive
+/// substring search over the addresses, subject and preview of `emails`
+/// ("novak" finds "Nováková"). A trigram FTS5 table keyed by the emails rowid,
+/// kept by triggers, filled once from the rows already there. Servers cannot
+/// do this (Exchange searches US-ASCII only).
+fn email_text_statements() -> Vec<String> {
+    let values = |row: &str| {
+        format!(
+            "{}, {}, {}, {row}.subject, {row}.preview",
+            address_text(&format!("{row}.from_addr")),
+            address_text(&format!("{row}.to_addr")),
+            address_text(&format!("{row}.cc")),
+        )
+    };
+    let new = values("new");
+    vec![
+        "CREATE VIRTUAL TABLE email_text USING fts5(from_addr, to_addr, cc, subject, preview, \
+         tokenize = 'trigram remove_diacritics 1')"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER email_text_insert AFTER INSERT ON emails BEGIN \
+             INSERT OR REPLACE INTO email_text(rowid, from_addr, to_addr, cc, subject, preview) \
+             VALUES (new.rowid, {new}); END"
+        ),
+        "CREATE TRIGGER email_text_delete AFTER DELETE ON emails BEGIN \
+         DELETE FROM email_text WHERE rowid = old.rowid; END"
+            .to_owned(),
+        // Sync rewrites `preview` with the value it already has on every flag
+        // change: only a real change is worth re-indexing the row.
+        format!(
+            "CREATE TRIGGER email_text_update AFTER UPDATE OF from_addr, to_addr, cc, subject, preview \
+             ON emails WHEN old.from_addr IS NOT new.from_addr OR old.to_addr IS NOT new.to_addr \
+             OR old.cc IS NOT new.cc OR old.subject IS NOT new.subject \
+             OR old.preview IS NOT new.preview BEGIN \
+             INSERT OR REPLACE INTO email_text(rowid, from_addr, to_addr, cc, subject, preview) \
+             VALUES (new.rowid, {new}); END"
+        ),
+        format!(
+            "INSERT INTO email_text(rowid, from_addr, to_addr, cc, subject, preview) \
+             SELECT emails.rowid, {} FROM emails",
+            values("emails")
+        ),
+    ]
+}
+
+/// Creates `email_text` when it is missing, and again when its triggers are
+/// not the ones of [`email_text_statements`] (an earlier form of the table).
+async fn migrate_email_text(db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    let stmts = email_text_statements();
+    let have: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'email\\_text\\_%' ESCAPE '\\'",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let triggers: Vec<&String> = stmts
+        .iter()
+        .filter(|s| s.starts_with("CREATE TRIGGER"))
+        .collect();
+    if have.len() == triggers.len() && triggers.iter().all(|t| have.contains(t)) {
+        return Ok(());
+    }
+    for name in [
+        "email_text_insert",
+        "email_text_delete",
+        "email_text_update",
+    ] {
+        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER IF EXISTS {name}")))
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::query("DROP TABLE IF EXISTS email_text")
+        .execute(&mut *db)
+        .await?;
+    for stmt in stmts {
+        sqlx::query(AssertSqlSafe(stmt)).execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
 /// Creates missing tables, columns and indexes, as AutoMigrate does.
 pub(crate) async fn migrate(db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     for t in TABLES {
@@ -257,7 +349,7 @@ pub(crate) async fn migrate(db: &mut SqliteConnection) -> Result<(), sqlx::Error
             }
         }
     }
-    Ok(())
+    migrate_email_text(db).await
 }
 
 fn valid_account_id(id: &str) -> bool {
@@ -323,4 +415,71 @@ async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn matches(db: &mut SqliteConnection, q: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM email_text WHERE email_text MATCH ?")
+            .bind(format!("\"{q}\""))
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// `email_text` holds the names and addresses of the address columns, not
+    /// their JSON; a table of an earlier form is built again on open; an
+    /// update that changes none of its columns leaves the row alone.
+    #[tokio::test]
+    async fn email_text_is_rebuilt_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open_upstream(&dir.path().join("i.sqlite")).await.unwrap();
+        let mut db = pool.acquire().await.unwrap();
+        migrate(&mut db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO emails (id, thread_id, received_at, size, keywords, from_addr, to_addr, cc, subject, preview) \
+             VALUES ('e1', 't1', '2026-02-02', 1, '{}', \
+             '[{\"name\":\"Jana Nováková\",\"email\":\"jana@example.test\"}]', \
+             '[{\"email\":\"user@example.test\"}]', '', 'Smlouva', 'Dobrý den')",
+        )
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        assert_eq!(matches(&mut db, "novakova").await, 1);
+        assert_eq!(matches(&mut db, "user@example").await, 1);
+        assert_eq!(matches(&mut db, "email").await, 0);
+
+        // The table as first written: the address columns as JSON.
+        for stmt in [
+            "DROP TRIGGER email_text_update",
+            "DELETE FROM email_text",
+            "INSERT INTO email_text(rowid, from_addr, to_addr, cc, subject, preview) \
+             SELECT rowid, from_addr, to_addr, cc, subject, preview FROM emails",
+        ] {
+            sqlx::query(stmt).execute(&mut *db).await.unwrap();
+        }
+        assert_eq!(matches(&mut db, "email").await, 1);
+        migrate(&mut db).await.unwrap();
+        assert_eq!(matches(&mut db, "email").await, 0);
+        assert_eq!(matches(&mut db, "novakova").await, 1);
+
+        // Only a change of an indexed column writes the row again.
+        sqlx::query("UPDATE email_text SET subject = 'stale' WHERE rowid = 1")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE emails SET seen = 1, preview = preview WHERE id = 'e1'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(matches(&mut db, "stale").await, 1);
+        sqlx::query("UPDATE emails SET subject = 'Faktura' WHERE id = 'e1'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(matches(&mut db, "stale").await, 0);
+        assert_eq!(matches(&mut db, "faktura").await, 1);
+    }
 }

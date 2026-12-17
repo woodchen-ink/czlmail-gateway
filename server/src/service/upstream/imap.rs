@@ -159,6 +159,8 @@ pub(super) struct ServerCaps {
     uidplus: bool,
     /// Learned when the server answers BAD to BODYSTRUCTURE.
     no_body_structure: bool,
+    /// Learned when the server answers SEARCH CHARSET UTF-8 with BADCHARSET.
+    no_utf8_search: bool,
 }
 
 impl ServerCaps {
@@ -376,6 +378,7 @@ impl Upstream {
         {
             let mut g = self.shared();
             sc.no_body_structure = g.caps.no_body_structure;
+            sc.no_utf8_search = g.caps.no_utf8_search;
             g.caps = sc;
         }
         tracing::info!(

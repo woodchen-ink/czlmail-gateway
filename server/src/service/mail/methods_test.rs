@@ -706,3 +706,57 @@ async fn upstream_refusals() {
         .await;
     assert_eq!(m["notFound"], json!([a]));
 }
+
+/// "novak" finds "Nováková": a text condition also matches the index's
+/// addresses and subject without regard to accents, and when the server
+/// cannot run the search (Exchange with accented text) the index answers alone.
+#[tokio::test]
+async fn query_ignores_accents() {
+    let e = Env::new().await;
+    let inbox = e.ids["inbox"].clone();
+    let raw = "From: =?UTF-8?Q?Jana_Nov=C3=A1kov=C3=A1?= <jana@example.test>\r\n\
+               To: user@example.test\r\nSubject: =?UTF-8?Q?Smlouva_Ji=C4=8D=C3=ADn?=\r\n\
+               Date: Mon, 2 Feb 2026 08:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+               Dobry den\r\n";
+    let id =
+        e.up.deliver(&inbox, raw.as_bytes(), &[], false, Utc::now())
+            .await;
+    e.up.deliver(&inbox, &sample("Plain"), &[], false, Utc::now())
+        .await;
+
+    for text in ["novak", "NOVÁKOVÁ", "nováková", "jicin", "Jičín"] {
+        assert_eq!(
+            e.query(json!({"text": text})).await,
+            vec![id.clone()],
+            "{text}"
+        );
+    }
+    assert_eq!(e.query(json!({"from": "novakova"})).await, vec![id.clone()]);
+    assert_eq!(e.query(json!({"subject": "JIČÍN"})).await, vec![id.clone()]);
+    // Two letters are too short for the index: a scan, exact about accents.
+    assert_eq!(e.query(json!({"subject": "ČÍ"})).await, vec![id.clone()]);
+    assert!(e.query(json!({"subject": "ci"})).await.is_empty());
+    // The index holds names and addresses, not the JSON they are stored in.
+    for key in ["mail", "name", "email"] {
+        assert!(e.query(json!({"text": key})).await.is_empty(), "{key}");
+        assert!(e.query(json!({"from": key})).await.is_empty(), "{key}");
+    }
+    assert_eq!(
+        e.query(json!({"from": "jana@example"})).await,
+        vec![id.clone()]
+    );
+    // The server still answers what the index lacks (the body).
+    assert_eq!(e.query(json!({"text": "dobry"})).await, vec![id.clone()]);
+    assert!(e.query(json!({"text": "novy"})).await.is_empty());
+
+    e.up.faults.lock().unwrap().searches = Some(ErrorKind::Rejected);
+    assert_eq!(e.query(json!({"text": "novak"})).await, vec![id.clone()]);
+    assert!(e.query(json!({"text": "dobry"})).await.is_empty());
+    let (name, r) = e
+        .call("Email/query", json!({"filter": {"body": "dobry"}}))
+        .await;
+    assert!(
+        name == "error" && r["type"] == json!("unsupportedFilter"),
+        "{r}"
+    );
+}
