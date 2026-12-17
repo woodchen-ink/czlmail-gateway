@@ -523,10 +523,15 @@ fn assert_same(what: &str, go: &Value, rust: &Value) {
 async fn schema_matches_go() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path(), "acc1").await.unwrap();
-    let rows = sqlx::query("SELECT type || ' ' || name, COALESCE(sql, '') FROM sqlite_master")
-        .fetch_all(s.db())
-        .await
-        .unwrap();
+    // `email_text` (the search index, its triggers and FTS5's own tables) is
+    // this gateway's addition; everything else is as the Go gateway wrote it.
+    let rows = sqlx::query(
+        "SELECT type || ' ' || name, COALESCE(sql, '') FROM sqlite_master \
+         WHERE substr(name, 1, 10) <> 'email_text'",
+    )
+    .fetch_all(s.db())
+    .await
+    .unwrap();
     let got: BTreeMap<String, String> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
     let want: BTreeMap<String, String> = serde_json::from_value(load("schema.json")).unwrap();
     assert_eq!(got, want);
