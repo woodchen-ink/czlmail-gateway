@@ -249,7 +249,9 @@ export const upstreamsApi = {
     id: string,
     body: Partial<UpstreamInput> & { sentCopy?: SentCopy }
   ) => api.patch<UpstreamView>(path(id), body),
-  testExisting: (id: string) => api.post<ProbeReport>(`${path(id)}/test`),
+  /** Tests the saved settings, with optional changes on top (not saved). */
+  testExisting: (id: string, changes?: Partial<UpstreamInput>) =>
+    api.post<ProbeReport>(`${path(id)}/test`, changes),
   pause: (id: string) => api.post<UpstreamView>(`${path(id)}/pause`),
   resume: (id: string) => api.post<UpstreamView>(`${path(id)}/resume`),
   setDefault: (id: string) => api.post<UpstreamView>(`${path(id)}/default`),

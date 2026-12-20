@@ -232,7 +232,7 @@ Each card shows the status, how the mailbox is watched and its proxy. The watch 
 | IDLE push | The inbox is pushed within about a second; other folders are polled (every minute after a change, every 3 minutes otherwise, every 10 minutes for Junk and Trash) |
 | Polling | The server cannot push; everything is polled |
 
-The card menu has Test connection, Pause sync / Resume sync, Update password, Proxy settings, Sending, Make default and Remove mailbox. Removing disconnects the gateway and deletes its local index; the mail on the server is untouched.
+The card menu has Test connection, Pause sync / Resume sync, Servers and sign-in, Proxy settings, Sending, Make default and Remove mailbox. Servers and sign-in (IMAP mailboxes) changes the host, port and encryption of IMAP and SMTP and both logins; an empty password keeps the stored one, and a changed server or username asks for its password again. Removing disconnects the gateway and deletes its local index; the mail on the server is untouched.
 
 ### SOCKS5 proxy
 
@@ -436,7 +436,7 @@ The Overview shows whether the gateway is healthy and what needs your attention.
 | --- | --- | --- | --- |
 | OK | | synced and watching | nothing |
 | Syncing | 50310 | first import running; the card shows progress | wait. The account cannot be read or changed in czlmail until it finishes |
-| Re-authorize | 40110 | the server refused the password, or the OAuth grant is gone | IMAP: **Update password** with a new app password; Gmail / Microsoft: **Re-authorize**. The gateway does not retry on its own until you do |
+| Re-authorize | 40110 | the server refused the password, or the OAuth grant is gone | IMAP: **Servers and sign-in** with a new app password; Gmail / Microsoft: **Re-authorize**. The gateway does not retry on its own until you do |
 | Unreachable | 50210 | network, proxy, TLS or server failure | the gateway retries with backoff (5 seconds up to 5 minutes); the card's last error tells you why |
 | Unreachable (throttled) | 42910 | the provider is limiting the gateway | nothing; it recovers by itself. If it keeps happening, check whether something else hammers the same mailbox |
 | Paused | 42310 | you paused sync in the card menu | **Resume sync** |
