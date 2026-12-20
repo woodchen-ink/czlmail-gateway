@@ -89,7 +89,8 @@ function endpoint(
  * wants the password again. */
 function moved(view: EndpointView, server: ServerDraft, username: string) {
   return (
-    server.host.trim() !== view.host ||
+    // The gateway stores host names in lower case.
+    server.host.trim().toLowerCase() !== view.host ||
     Number(server.port) !== view.port ||
     server.tls !== view.tls ||
     username !== view.username
@@ -106,18 +107,22 @@ function PasswordForm({
   const t = useT()
   const qc = useQueryClient()
   const imapView = upstream.view.imap
-  const smtpView = upstream.view.smtp
+  // An empty SMTP username signs in with the IMAP one (and its password): compare
+  // against the login SMTP really uses, or an untouched form reads as changed.
+  const smtpView = {
+    ...upstream.view.smtp,
+    username: upstream.view.smtp.username || imapView.username,
+  }
   const hasSmtp = !!smtpView.host
-  // An empty SMTP username signs in with the IMAP one (and its password).
-  const wasSame = !smtpView.username || smtpView.username === imapView.username
+  const wasSame = smtpView.username === imapView.username
   const [imapServer, setImapServer] = React.useState(draftOf(imapView))
   const [smtpServer, setSmtpServer] = React.useState(draftOf(smtpView))
   const [username, setUsername] = React.useState(imapView.username)
   const [password, setPassword] = React.useState("")
   const [sameCreds, setSameCreds] = React.useState(wasSame)
-  const [smtpUser, setSmtpUser] = React.useState(
-    wasSame ? "" : smtpView.username
-  )
+  // Starts with the saved login, so turning the switch off leaves a form that can
+  // be saved rather than an empty field and a disabled button.
+  const [smtpUser, setSmtpUser] = React.useState(smtpView.username)
   const [smtpPass, setSmtpPass] = React.useState("")
 
   const user = username.trim() || upstream.email

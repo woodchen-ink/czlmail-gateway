@@ -522,7 +522,10 @@ impl Upstreams {
         let rep = upstream::probe(cfg)
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
+        // Only the saved server's capabilities belong on the row: a test with a
+        // changed IMAP endpoint may have reached another server.
         if !existing_id.is_empty()
+            && in_.imap.is_none()
             && let Some(caps) = &rep.imap.capabilities
             && let Ok(b) = serde_json::to_string(caps)
         {
