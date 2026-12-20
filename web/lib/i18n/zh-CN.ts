@@ -260,7 +260,7 @@ export const zhCN = {
     pause: "暂停同步",
     resume: "恢复同步",
     reauth: "重新授权",
-    updatePassword: "更新密码",
+    updatePassword: "服务器与登录",
     proxySettings: "代理设置",
     setDefault: "设为默认",
     remove: "删除邮箱",
@@ -386,8 +386,10 @@ export const zhCN = {
     identityEmpty: "还没有发件身份",
     noSignature: "无签名",
     // Password dialog
-    passwordTitle: (name: string) => `更新密码 · ${name}`,
-    passwordSaved: "密码已更新, 正在重新连接",
+    passwordTitle: (name: string) => `服务器与登录 · ${name}`,
+    passwordSaved: "已保存, 正在重新连接",
+    keepPasswordHint: "留空则保留已保存的密码",
+    passwordNeeded: "服务器或登录信息已更改, 请输入密码",
     // Name and address dialog
     rename: "名称与地址",
     renameTitle: (name: string) => `名称与地址 · ${name}`,

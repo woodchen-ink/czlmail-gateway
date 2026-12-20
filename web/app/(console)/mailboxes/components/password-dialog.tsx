@@ -15,16 +15,26 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Label } from "@/components/ui/label"
+import { Switch } from "@/components/ui/switch"
 import {
   upstreamsApi,
   type EndpointInput,
+  type ProbeReport,
   type Upstream,
   type UpstreamView,
 } from "@/lib/api/upstreams"
+import { errorText } from "@/lib/errors"
 import { useT } from "@/lib/i18n"
 import { qk } from "@/lib/queries"
 
-/** Re-authorise an IMAP mailbox: a new password (or authorisation code) for IMAP and SMTP. */
+import { ConnectionReport } from "./connection-report"
+import { ServerFields, type ServerDraft } from "./server-fields"
+
+/**
+ * Servers and sign-in of an IMAP mailbox: host, port and TLS of IMAP and SMTP, the
+ * IMAP login, and the SMTP login when SMTP signs in with an account of its own.
+ */
 export function PasswordDialog({
   upstream,
   onOpenChange,
@@ -34,7 +44,14 @@ export function PasswordDialog({
 }) {
   return (
     <Dialog open={!!upstream} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="max-h-[90vh] overflow-y-auto sm:max-w-xl"
+        // Most visits are for a new password: start there, not in the IMAP host.
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          document.getElementById("new-pass")?.focus()
+        }}
+      >
         {upstream && (
           <PasswordForm
             upstream={upstream}
@@ -46,14 +63,37 @@ export function PasswordDialog({
   )
 }
 
-function endpoint(e: UpstreamView["imap"], password: string): EndpointInput {
+type EndpointView = UpstreamView["imap"]
+
+const draftOf = (e: EndpointView): ServerDraft => ({
+  host: e.host,
+  port: e.port ? String(e.port) : "",
+  tls: e.tls as ServerDraft["tls"],
+})
+
+function endpoint(
+  server: ServerDraft,
+  username: string,
+  password: string
+): EndpointInput {
   return {
-    host: e.host,
-    port: e.port,
-    tls: e.tls,
-    username: e.username,
+    host: server.host.trim(),
+    port: Number(server.port),
+    tls: server.tls,
+    username,
     password,
   }
+}
+
+/** Whether the server or the login differs from the saved one: the gateway then
+ * wants the password again. */
+function moved(view: EndpointView, server: ServerDraft, username: string) {
+  return (
+    server.host.trim() !== view.host ||
+    Number(server.port) !== view.port ||
+    server.tls !== view.tls ||
+    username !== view.username
+  )
 }
 
 function PasswordForm({
@@ -65,19 +105,70 @@ function PasswordForm({
 }) {
   const t = useT()
   const qc = useQueryClient()
+  const imapView = upstream.view.imap
+  const smtpView = upstream.view.smtp
+  const hasSmtp = !!smtpView.host
+  // An empty SMTP username signs in with the IMAP one (and its password).
+  const wasSame = !smtpView.username || smtpView.username === imapView.username
+  const [imapServer, setImapServer] = React.useState(draftOf(imapView))
+  const [smtpServer, setSmtpServer] = React.useState(draftOf(smtpView))
+  const [username, setUsername] = React.useState(imapView.username)
   const [password, setPassword] = React.useState("")
+  const [sameCreds, setSameCreds] = React.useState(wasSame)
+  const [smtpUser, setSmtpUser] = React.useState(
+    wasSame ? "" : smtpView.username
+  )
+  const [smtpPass, setSmtpPass] = React.useState("")
+
+  const user = username.trim() || upstream.email
+  const imapMoved = moved(imapView, imapServer, user)
+  // The gateway keeps a stored password when the new one is empty, but a changed
+  // server or login needs its password again.
+  const imapMissing = imapMoved && !password
+  const imap =
+    password || imapMoved ? endpoint(imapServer, user, password) : undefined
+
+  let smtp: EndpointInput | undefined
+  let smtpMissing = false
+  if (hasSmtp && sameCreds) {
+    // SMTP follows IMAP: it gets the IMAP login and password.
+    const m = moved(smtpView, smtpServer, user)
+    if (password || m) {
+      smtp = endpoint(smtpServer, user, password)
+      smtpMissing = m && !password
+    }
+  } else if (hasSmtp) {
+    const su = smtpUser.trim()
+    const m = moved(smtpView, smtpServer, su)
+    smtpMissing = !su || (m && !smtpPass)
+    if (smtpPass || m) smtp = endpoint(smtpServer, su, smtpPass)
+  }
+  const serversOk =
+    !!imapServer.host.trim() &&
+    !!imapServer.port &&
+    (!hasSmtp || (!!smtpServer.host.trim() && !!smtpServer.port))
+  const ready = serversOk && !imapMissing && !smtpMissing
+  const canSave = !!(imap || smtp) && ready
+  const changes = { imap, smtp }
+
+  // A test result counts only for the exact settings it was run with.
+  const fingerprint = JSON.stringify(changes)
+  const [tested, setTested] = React.useState<{
+    fingerprint: string
+    report: ProbeReport
+  } | null>(null)
+  const report = tested?.fingerprint === fingerprint ? tested.report : null
+  const [error, setError] = React.useState("")
+
+  const test = useMutation({
+    mutationFn: () => upstreamsApi.testExisting(upstream.id, changes),
+    meta: { silent: true },
+    onMutate: () => setError(""),
+    onSuccess: (r) => setTested({ fingerprint, report: r }),
+    onError: (e) => setError(errorText(e)),
+  })
   const save = useMutation({
-    mutationFn: () =>
-      upstreamsApi.update(upstream.id, {
-        imap: endpoint(upstream.view.imap, password),
-        // SMTP signs in with the same account in the usual setup; a separate SMTP
-        // login keeps its own password.
-        smtp:
-          upstream.view.smtp.host &&
-          upstream.view.smtp.username === upstream.view.imap.username
-            ? endpoint(upstream.view.smtp, password)
-            : undefined,
-      }),
+    mutationFn: () => upstreamsApi.update(upstream.id, changes),
     onSuccess: () => {
       toast.success(t.mailboxes.passwordSaved)
       qc.invalidateQueries({ queryKey: qk.upstreams })
@@ -85,6 +176,7 @@ function PasswordForm({
       onClose()
     },
   })
+  const imapPassError = imapMissing || (sameCreds && smtpMissing)
   return (
     <>
       <DialogHeader>
@@ -94,26 +186,100 @@ function PasswordForm({
         <DialogDescription>{t.mailboxes.passwordHint}</DialogDescription>
       </DialogHeader>
       <form
-        className="grid gap-4"
+        className="grid gap-5"
         onSubmit={(e) => {
           e.preventDefault()
-          save.mutate()
+          if (canSave) save.mutate()
         }}
       >
-        <FormField
-          id="new-pass"
-          label={t.mailboxes.password}
-          type="password"
-          autoComplete="new-password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
+        <div className="grid gap-3">
+          <ServerFields
+            id="imap"
+            title={t.mailboxes.imapServer}
+            value={imapServer}
+            onChange={setImapServer}
+          />
+          <div className="grid items-start gap-3 sm:grid-cols-2">
+            <FormField
+              id="imap-user"
+              label={t.mailboxes.username}
+              autoComplete="off"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+            <FormField
+              id="new-pass"
+              label={t.mailboxes.password}
+              type="password"
+              autoComplete="new-password"
+              hint={imapPassError ? undefined : t.mailboxes.keepPasswordHint}
+              error={imapPassError ? t.mailboxes.passwordNeeded : undefined}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+        </div>
+        {hasSmtp && (
+          <div className="grid gap-3">
+            <ServerFields
+              id="smtp"
+              title={t.mailboxes.smtpServer}
+              value={smtpServer}
+              onChange={setSmtpServer}
+            />
+            <div className="flex items-center gap-2">
+              <Switch
+                id="pw-same-creds"
+                checked={sameCreds}
+                onCheckedChange={setSameCreds}
+              />
+              <Label htmlFor="pw-same-creds" className="text-sm font-normal">
+                {t.mailboxes.smtpSameCredentials}
+              </Label>
+            </div>
+            {!sameCreds && (
+              <div className="grid items-start gap-3 sm:grid-cols-2">
+                <FormField
+                  id="smtp-user"
+                  label={t.mailboxes.username}
+                  autoComplete="off"
+                  value={smtpUser}
+                  onChange={(e) => setSmtpUser(e.target.value)}
+                />
+                <FormField
+                  id="smtp-pass"
+                  label={t.mailboxes.password}
+                  type="password"
+                  autoComplete="new-password"
+                  hint={smtpMissing ? undefined : t.mailboxes.keepPasswordHint}
+                  error={
+                    smtpMissing && smtpUser.trim()
+                      ? t.mailboxes.passwordNeeded
+                      : undefined
+                  }
+                  value={smtpPass}
+                  onChange={(e) => setSmtpPass(e.target.value)}
+                />
+              </div>
+            )}
+          </div>
+        )}
+        {report && <ConnectionReport report={report} />}
+        {error && <p className="text-sm text-destructive">{error}</p>}
         <DialogFooter>
           <Button type="button" variant="ghost" onClick={onClose}>
             {t.common.cancel}
           </Button>
-          <Button type="submit" disabled={!password || save.isPending}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!ready || test.isPending}
+            onClick={() => test.mutate()}
+          >
+            {test.isPending && <Spinner />}
+            {t.mailboxes.test}
+          </Button>
+          <Button type="submit" disabled={!canSave || save.isPending}>
             {save.isPending && <Spinner />}
             {t.common.save}
           </Button>
